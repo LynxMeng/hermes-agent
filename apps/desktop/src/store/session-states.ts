@@ -1877,11 +1877,14 @@ export function isBotChatSession(sessionId: null | string | undefined): boolean 
   return Boolean(stored && $botChatSessionIds.get().has(stored))
 }
 
-/** Pane/runtime caches use bare stored IDs: never retarget an open surface to another gateway's
- * same-ID session. Only the redesign's cross-profile list asks; classic opens as main does. A
- * verdict only: the internal open paths refuse quietly, the user's open says why. */
-export function sessionOwnerOpenable(storedSessionId: string, owner?: SessionProfileRoute): boolean {
-  if (!owner?.connectionId || !$sessionListSpansProfiles.get()) {
+/** Pane/runtime caches use bare stored IDs: never retarget an open surface to another owner's
+ * same-ID session. The Inbox spans profiles even when the classic sidebar does not. */
+export function sessionOwnerOpenable(
+  storedSessionId: string,
+  owner?: SessionProfileRoute,
+  crossProfile = $sessionListSpansProfiles.get()
+): boolean {
+  if (!owner?.connectionId || !crossProfile) {
     return true
   }
 

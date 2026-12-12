@@ -5,9 +5,10 @@ export const deInbox: InboxCopy = {
   unreadCount: (count: number) => `${count} ungelesen`,
   loading: 'Posteingang wird geladen…',
   loadFailed: 'Posteingang konnte nicht geladen werden',
+  partial: 'Einige Posteingänge konnten nicht geladen werden. Die Ergebnisse sind möglicherweise unvollständig.',
   emptyTitle: 'Noch keine Ergebnisse',
   emptyDesc:
-    'Dieser Posteingang zeigt Ergebnisse, die die geplanten Jobs dieses Profils hierher senden. Die Zustellungseinstellungen und letzten Läufe eines Jobs finden Sie unter Geplante Jobs.',
+    'Dieser Posteingang zeigt Ergebnisse, die die geplanten Jobs hierher senden. Die Zustellungseinstellungen und letzten Läufe eines Jobs finden Sie unter Geplante Jobs.',
   running: 'Läuft',
   unread: 'Ungelesen',
   noPreview: 'Ohne Antwort beendet.',

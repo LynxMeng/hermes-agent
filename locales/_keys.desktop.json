@@ -1963,6 +1963,7 @@
     "inbox.newResultsBody",
     "inbox.newResultsTitle",
     "inbox.noPreview",
+    "inbox.partial",
     "inbox.refresh",
     "inbox.refreshing",
     "inbox.running",

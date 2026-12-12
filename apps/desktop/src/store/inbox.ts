@@ -1,26 +1,20 @@
 /**
- * Inbox: finished scheduled-job (cron) runs, newest first, with a backend read
- * state. The gateway is the authority (`inbox.list` / `inbox.read`, profile
- * scoped); these atoms are a cache of the ACTIVE profile's inbox on the active
- * connection.
- *
- * Read state is the backend session-unread watermark, so opening the run
- * anywhere (sidebar, another surface) clears it too; the next refresh shows
- * that. `markInboxItemRead` is the explicit write from the Inbox view:
- * optimistic, rolled back on failure, and a list page that lands mid-write
- * cannot repaint the old value over it.
- *
- * New-result notifications fire only for runs that FINISH after the first list
- * in a scope (the baseline): a run first seen while still running notifies
- * when it completes; nothing replays on launch, reconnect or profile switch.
+ * Scheduled-job runs on the active connection. Discovery gives us candidates,
+ * not access: only an owner's successful inbox.list contributes rows or a
+ * filter choice. The gateway owns the session watermark and continuation.
  */
+import { jsonRpcErrorReason } from '@hermes/shared'
 import { atom } from 'nanostores'
 
 import { INBOX_ROUTE } from '@/app/routes'
+import type { DesktopConnectionsRegistry } from '@/global'
+import type { HermesGateway } from '@/hermes'
 import { translateNow } from '@/i18n'
 import { isMissingRpcMethod } from '@/lib/gateway-rpc'
+import { $connectionsRegistry, sshRemoteProfile } from '@/store/connection-registry-state'
 import { $activeConnectionId } from '@/store/connections'
-import { requestGatewayForAgent } from '@/store/gateway'
+import { gatewayRouteState, requestGatewayForAgent } from '@/store/gateway'
+import { $gatewaySocketStates } from '@/store/gateway-socket-states'
 import { recordIaAction } from '@/store/ia-metrics'
 import {
   $changeEventsAvailable,
@@ -30,8 +24,10 @@ import {
 } from '@/store/live-sync'
 import { dispatchNativeNotification } from '@/store/native-notifications'
 import { notify } from '@/store/notifications'
-import { $activeGatewayProfile } from '@/store/profile'
+import { $activeGatewayProfile, $profilesByConnection } from '@/store/profile'
 import { $gatewayState } from '@/store/session'
+
+import { connectionTargetKey } from '../../electron/connection-target'
 
 export interface InboxItem {
   session_id: string
@@ -44,83 +40,166 @@ export interface InboxItem {
   running: boolean
 }
 
+interface InboxOwner {
+  connectionId: null | string
+  profile: string
+}
+
+export interface OwnedInboxItem extends InboxItem, InboxOwner {}
+
 interface InboxListResponse {
   items: InboxItem[]
   unread_count: number
 }
 
-interface InboxReadResponse {
-  session_id: string
-  unread: boolean
-}
-
-// The whole server window: `inbox.list` reads only the newest 200
-// runs (`LIST_MAX`, gateway/session_inbox.py) and counts `unread_count` over that same
-// window, so asking for all of it keeps every counted unread run listed.
+// One full server window PER owner: the unread count covers those same
+// 200 runs (gateway/session_inbox.py). Never truncate the merged view.
 const INBOX_LIST_LIMIT = 200
-// A cron run's finish moves state.db several times in a row; one list read
-// after the burst settles is enough.
+const MAX_CONCURRENT_LISTS = 4
 const TICK_COALESCE_MS = 1_500
-// Older backends broadcast no change events: poll slowly instead.
 const BACKSTOP_POLL_MS = 60_000
 
-export const $inboxItems = atom<InboxItem[]>([])
+export const $inboxItems = atom<OwnedInboxItem[]>([])
+export const $inboxProfiles = atom<string[]>([])
 export const $inboxUnreadCount = atom(0)
-/** False until a backend answers `inbox.list`; false again on -32601 (older
- *  backend). Hides the sidebar entry rather than showing a dead page. */
 export const $inboxAvailable = atom(false)
-/** True once the current scope's first list landed (the page's loading gate). */
 export const $inboxLoaded = atom(false)
-/** True when the current scope's first list failed (nothing to show yet), so
- *  the page offers Retry instead of loading forever. Cleared by a landed list. */
 export const $inboxLoadError = atom(false)
+export const $inboxPartial = atom(false)
 
-interface ScopeState {
-  scope: string
-  /** Runs already seen FINISHED in this scope. Null = no baseline yet. */
+interface OwnerState extends InboxOwner {
+  target: null | string
+  items: null | OwnedInboxItem[]
+  error: 'missing' | 'failed' | null
+  /** Finished runs already seen. The first list per owner is a silent baseline. */
   settled: null | Set<string>
-  /** session_id -> unread value we wrote and have not seen confirmed. */
-  pendingWrites: Map<string, boolean>
+  writes: Map<string, { unread: boolean; acknowledged: boolean }>
 }
 
-let state: ScopeState = { scope: '', settled: null, pendingWrites: new Map() }
-// Only one window per app raises new-result alerts; peers just mirror the list.
-let announces = true
+// One current connection. Replacing a state object invalidates its late RPCs,
+// even on a round trip back to an identically named owner.
+const owners = new Map<string, OwnerState>()
+const rowOwners = new WeakMap<OwnedInboxItem, OwnerState>()
+const queued = new Set<OwnerState>()
+let invalidated: {
+  connectionId: string
+  removed: boolean
+  registry: DesktopConnectionsRegistry | null
+  sockets: Set<HermesGateway>
+} | null = null
 let inFlight: null | Promise<void> = null
-let rerunRequested = false
+let announces = true
 
-interface InboxScope {
-  connectionId: null | string
-  profile: string
-  scope: string
+function targetFor(connectionId: null | string) {
+  const entry = $connectionsRegistry.get()?.connections.find(row => row.id === connectionId)
+
+  return entry ? connectionTargetKey(entry) : null
 }
 
-function currentScope(): InboxScope {
-  const connectionId = $activeConnectionId.get() ?? null
-  const profile = $activeGatewayProfile.get()
-
-  return { connectionId, profile, scope: `${connectionId ?? ''}\u0000${profile}` }
+function current(owner: OwnerState): boolean {
+  return (
+    owners.get(owner.profile) === owner &&
+    owner.connectionId === $activeConnectionId.get() &&
+    owner.target === targetFor(owner.connectionId)
+  )
 }
 
-/** A reply belongs on screen only while its scope is both the cached one and
- *  the one the window is on NOW (a switch may not have re-entered yet). */
-function isLive(scope: string): boolean {
-  return state.scope === scope && currentScope().scope === scope
+export function isCurrentInboxItem(item: OwnedInboxItem): boolean {
+  // A replacement endpoint may reuse both the profile and the session id.
+  const owner = rowOwners.get(item)
+
+  return (
+    !!owner &&
+    current(owner) &&
+    owner.connectionId === item.connectionId &&
+    !!owner.items?.some(row => row.session_id === item.session_id)
+  )
 }
 
-function enterScope(scope: string): void {
-  if (state.scope === scope) {
-    return
+function publish() {
+  const loaded = [...owners.values()].filter(owner => owner.items !== null)
+  const failed = [...owners.values()].some(owner => owner.error === 'failed')
+  const items = loaded.flatMap(owner => owner.items ?? []).sort((a, b) => b.delivered_at - a.delivered_at)
+
+  for (const item of items) {
+    rowOwners.set(item, owners.get(item.profile)!)
+  }
+  $inboxItems.set(items)
+  $inboxProfiles.set(loaded.map(owner => owner.profile))
+  $inboxUnreadCount.set(items.filter(item => item.unread).length)
+  $inboxAvailable.set(loaded.length > 0)
+  $inboxLoaded.set(loaded.length > 0)
+  $inboxLoadError.set(!loaded.length && failed)
+  $inboxPartial.set(loaded.length > 0 && [...owners.values()].some(owner => owner.error))
+}
+
+// A material edit can leave old sockets alive until their request/foreground
+// leases drain. Never re-list on one of them, even on a manual refresh.
+function awaitingRedial(connectionId: null | string, active: string): boolean {
+  if (!invalidated || invalidated.connectionId !== connectionId) {
+    return false
+  }
+  if (invalidated.removed) {
+    return true
   }
 
-  state = { scope, settled: null, pendingWrites: new Map() }
-  $inboxItems.set([])
-  $inboxUnreadCount.set(0)
-  $inboxLoaded.set(false)
-  $inboxLoadError.set(false)
+  for (const socket of invalidated.sockets) {
+    if (socket.connectionState !== 'open') {
+      invalidated.sockets.delete(socket)
+    }
+  }
+  if (
+    invalidated.sockets.size ||
+    (invalidated.registry && invalidated.registry === $connectionsRegistry.get()) ||
+    !gatewayRouteState(connectionId, active).open
+  ) {
+    return true
+  }
+
+  invalidated = null
+
+  return false
 }
 
-function announce(fresh: InboxItem[]): void {
+function syncOwners(): boolean {
+  const connectionId = $activeConnectionId.get()
+  const active = $activeGatewayProfile.get()
+  const target = targetFor(connectionId)
+  const missing = connectionId && connectionId !== 'local' && $connectionsRegistry.get() && !target
+  const profiles = new Set(missing || awaitingRedial(connectionId, active) ? [] : [active])
+
+  // A legacy (unnamed) source cannot be pinned. A managed SSH remoteProfile
+  // maps every Desktop alias to ONE backend: never count that inbox twice.
+  if (profiles.size && connectionId && (connectionId === 'local' || sshRemoteProfile(connectionId) === null)) {
+    for (const { name } of $profilesByConnection.get().get(connectionId) ?? []) {
+      if (name.trim()) {
+        profiles.add(name.trim())
+      }
+    }
+  }
+
+  let changed = false
+  for (const [key, owner] of owners) {
+    if (owner.connectionId !== connectionId || owner.target !== target || !profiles.has(key)) {
+      owners.delete(key)
+      queued.delete(owner)
+      changed = true
+    }
+  }
+  for (const profile of profiles) {
+    if (!owners.has(profile)) {
+      owners.set(profile, { connectionId, profile, target, items: null, error: null, settled: null, writes: new Map() })
+      changed = true
+    }
+  }
+  if (changed) {
+    publish()
+  }
+
+  return changed
+}
+
+function announce(fresh: OwnedInboxItem[]): void {
   if (!announces || !fresh.length) {
     return
   }
@@ -131,109 +210,109 @@ function announce(fresh: InboxItem[]): void {
   const body = single ? first.preview || translateNow('inbox.noPreview') : translateNow('inbox.newResultsBody')
 
   notify({ icon: 'inbox', kind: 'info', message: body, title })
-  // Global: a cron result belongs to no open chat. Fires only while Hermes is
-  // in the background; a click lands on the Inbox page via the activate path.
   dispatchNativeNotification({
     activate: INBOX_ROUTE,
     body,
     global: true,
     kind: 'inbox',
-    tag: single ? `inbox:${first.session_id}` : 'inbox',
+    tag: single ? `inbox:${JSON.stringify([first.connectionId, first.profile, first.session_id])}` : 'inbox',
     title
   })
 }
 
-function commit(response: InboxListResponse): void {
-  const items = (response.items ?? []).map(item => {
-    const written = state.pendingWrites.get(item.session_id)
+async function fetchOwner(owner: OwnerState): Promise<OwnedInboxItem[]> {
+  const { connectionId, profile } = owner
 
-    if (written === undefined) {
-      return item
-    }
-
-    if (written === item.unread) {
-      state.pendingWrites.delete(item.session_id)
-    }
-
-    return { ...item, unread: written }
-  })
-
-  let unreadCount = response.unread_count ?? items.filter(item => item.unread).length
-
-  for (const [id, written] of state.pendingWrites) {
-    const listed = response.items.find(item => item.session_id === id)
-
-    if (listed && listed.unread !== written) {
-      unreadCount += written ? 1 : -1
+  // A list STARTED after an ack is authoritative (including another client's
+  // changes). A list crossing a write must not repaint the old watermark.
+  for (const [id, write] of owner.writes) {
+    if (write.acknowledged) {
+      owner.writes.delete(id)
     }
   }
 
-  const finished = items.filter(item => !item.running)
-
-  if (state.settled) {
-    const settled = state.settled
-
-    // The first routine result to land in an Inbox that had none (one alerting window counts it).
-    if (announces && settled.size === 0 && finished.length > 0) {
-      recordIaAction('ia.first_result.proactive', 'state')
-    }
-
-    announce(finished.filter(item => item.unread && !settled.has(item.session_id)))
-  }
-
-  state.settled = new Set([...(state.settled ?? []), ...finished.map(item => item.session_id)])
-  $inboxItems.set(items)
-  $inboxUnreadCount.set(Math.max(0, unreadCount))
-  $inboxAvailable.set(true)
-  $inboxLoaded.set(true)
-  $inboxLoadError.set(false)
-}
-
-async function fetchOnce(): Promise<void> {
-  const { connectionId, profile, scope } = currentScope()
-
-  enterScope(scope)
-
+  let response: InboxListResponse
   try {
-    const response = await requestGatewayForAgent<InboxListResponse>(connectionId, profile, 'inbox.list', {
+    response = await requestGatewayForAgent<InboxListResponse>(connectionId, profile, 'inbox.list', {
       limit: INBOX_LIST_LIMIT
     })
-
-    if (isLive(scope)) {
-      commit(response)
+    if (!Array.isArray(response?.items)) {
+      throw new Error('Invalid inbox.list response')
     }
   } catch (error) {
-    if (!isLive(scope)) {
-      return
+    if (current(owner)) {
+      const missing = isMissingRpcMethod(error)
+      owner.error = missing ? 'missing' : 'failed'
+      // Keep a transiently disconnected owner's cache, never a revoked one.
+      const reason = String(jsonRpcErrorReason(error) ?? error)
+      if (missing || /permission_denied|profile_mismatch|unauthorized|forbidden|\b40[13]\b/i.test(reason)) {
+        owner.items = null
+        owner.settled = null
+        owner.writes.clear()
+      }
     }
 
-    if (isMissingRpcMethod(error)) {
-      $inboxAvailable.set(false)
-      $inboxItems.set([])
-      $inboxUnreadCount.set(0)
-    } else if (!$inboxLoaded.get()) {
-      $inboxLoadError.set(true)
-    }
-    // After a landed list a failure is transient: keep it; the next tick retries.
+    return []
   }
+
+  if (!current(owner)) {
+    return []
+  }
+
+  owner.error = null
+  owner.items = (response.items ?? []).map(item => ({
+    ...item,
+    connectionId,
+    profile,
+    unread: owner.writes.get(item.session_id)?.unread ?? item.unread
+  }))
+
+  const finished = owner.items.filter(item => !item.running)
+  const previous = owner.settled
+  if (announces && previous?.size === 0 && finished.length) {
+    recordIaAction('ia.first_result.proactive', 'state')
+  }
+
+  owner.settled = new Set([...(previous ?? []), ...finished.map(item => item.session_id)])
+
+  return previous ? finished.filter(item => item.unread && !previous.has(item.session_id)) : []
 }
 
-/** Fetch the active scope's inbox. Coalesced: calls during an in-flight fetch
- *  collapse into ONE follow-up fetch, so a burst of change ticks costs two
- *  requests at most. */
-export function refreshInbox(): Promise<void> {
+// Coalesce a burst by owner. A finite batch drains before another starts, so
+// one busy owner cannot starve its siblings or cause unbounded parallel dials.
+function refreshOwners(targets: Iterable<OwnerState>): Promise<void> {
+  for (const owner of targets) {
+    if (current(owner)) {
+      queued.add(owner)
+    }
+  }
   if (inFlight) {
-    rerunRequested = true
-
     return inFlight
+  }
+
+  if (!queued.size) {
+    return Promise.resolve()
   }
 
   inFlight = (async () => {
     try {
-      do {
-        rerunRequested = false
-        await fetchOnce()
-      } while (rerunRequested)
+      while (queued.size) {
+        const batch = [...queued]
+        queued.clear()
+        const fresh = new Map<OwnerState, OwnedInboxItem[]>()
+        let next = 0
+        const worker = async () => {
+          while (next < batch.length) {
+            const owner = batch[next++]
+            if (current(owner)) {
+              fresh.set(owner, await fetchOwner(owner))
+            }
+          }
+        }
+        await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_LISTS, batch.length) }, worker))
+        publish()
+        announce([...fresh].flatMap(([owner, items]) => (current(owner) ? items : [])))
+      }
     } finally {
       inFlight = null
     }
@@ -242,53 +321,46 @@ export function refreshInbox(): Promise<void> {
   return inFlight
 }
 
-function paintUnread(sessionId: string, unread: boolean): boolean {
-  const items = $inboxItems.get()
-  const index = items.findIndex(item => item.session_id === sessionId)
+export function refreshInbox(): Promise<void> {
+  syncOwners()
 
-  if (index === -1 || items[index].unread === unread) {
-    return false
-  }
-
-  $inboxItems.set(items.map((item, i) => (i === index ? { ...item, unread } : item)))
-  $inboxUnreadCount.set(Math.max(0, $inboxUnreadCount.get() + (unread ? 1 : -1)))
-
-  return true
+  return refreshOwners(owners.values())
 }
 
-/** Mark one run read (or unread): paint now, write `inbox.read`, roll back if
- *  the backend refuses. No-op when the row is unknown or already in that state. */
-export async function markInboxItemRead(sessionId: string, read = true): Promise<void> {
-  const { connectionId, profile, scope } = currentScope()
+/** Optimistic read of the original owner's session, never the active chat. */
+export async function markInboxItemRead(item: OwnedInboxItem, read = true): Promise<void> {
+  const { profile, connectionId, session_id: id } = item
+  const owner = rowOwners.get(item)
+  const row = owner?.items?.find(entry => entry.session_id === id)
 
-  if (state.scope !== scope || !paintUnread(sessionId, !read)) {
+  if (!owner || !row || !current(owner) || row.unread === !read) {
     return
   }
 
-  state.pendingWrites.set(sessionId, !read)
+  const write = { unread: !read, acknowledged: false }
+  const paint = (unread: boolean) => {
+    owner.items = owner.items?.map(entry => (entry.session_id === id ? { ...entry, unread } : entry)) ?? null
+    publish()
+  }
+
+  owner.writes.set(id, write)
+  paint(!read)
 
   try {
-    await requestGatewayForAgent<InboxReadResponse>(connectionId, profile, 'inbox.read', {
-      read,
-      session_id: sessionId
-    })
+    await requestGatewayForAgent(connectionId, profile, 'inbox.read', { read, session_id: id })
+    write.acknowledged = true
   } catch (error) {
-    if (!isLive(scope)) {
-      return
+    if (current(owner) && owner.writes.get(id) === write) {
+      owner.writes.delete(id)
+      paint(read)
+      throw error
     }
-
-    state.pendingWrites.delete(sessionId)
-    paintUnread(sessionId, read)
-    throw error
   }
 }
 
-/** Keep the inbox live for the window's life: refetch on gateway open and on
- *  scope change, on each (coalesced) `sessions.changed` tick, and on a slow
- *  poll only while the backend cannot push change events. Call once at boot
- *  from each full-shell window; `announce` only in the one that owns alerts. */
 export function watchInbox({ announce: raiseAlerts = true }: { announce?: boolean } = {}): () => void {
   announces = raiseAlerts
+  const dirty = new Set<OwnerState>()
   let tickTimer: null | ReturnType<typeof setTimeout> = null
   let pollTimer: null | ReturnType<typeof setInterval> = null
 
@@ -305,40 +377,83 @@ export function watchInbox({ announce: raiseAlerts = true }: { announce?: boolea
       clearInterval(pollTimer)
       pollTimer = null
     }
-
-    if (open() && !$changeEventsAvailable.get()) {
+    // The foreground socket's push capability does not guarantee notifications
+    // from independently routed siblings. Keep a slow backstop in that case.
+    if (open() && (!$changeEventsAvailable.get() || owners.size > 1)) {
       pollTimer = setInterval(refreshIfOpen, BACKSTOP_POLL_MS)
     }
   }
 
   const onTick = (tick: number) => {
-    const scope = currentScope()
     const notice = sessionsChangeNoticeForTick(tick)
-
-    if (!sessionsNoticeMatchesOwner(notice, scope.connectionId, scope.profile)) {
-      return
+    for (const owner of owners.values()) {
+      const backend = owner.connectionId && sshRemoteProfile(owner.connectionId)
+      if (
+        sessionsNoticeMatchesOwner(notice, owner.connectionId, owner.profile) ||
+        (backend && sessionsNoticeMatchesOwner(notice, owner.connectionId, backend))
+      ) {
+        dirty.add(owner)
+      }
     }
-
-    if (tickTimer === null) {
+    if (dirty.size && tickTimer === null) {
       tickTimer = setTimeout(() => {
         tickTimer = null
-        refreshIfOpen()
+        if (open()) {
+          void refreshOwners(dirty)
+        }
+        dirty.clear()
       }, TICK_COALESCE_MS)
     }
   }
 
   const onScopeOrState = () => {
-    // Drop the old scope's cache now, socket open or not: an in-flight reply
-    // for it then fails the scope check instead of painting or announcing.
-    enterScope(currentScope().scope)
+    syncOwners()
     syncPoll()
     refreshIfOpen()
   }
 
+  const onRoster = () => {
+    if (syncOwners()) {
+      syncPoll()
+      refreshIfOpen()
+    }
+  }
+
+  // An id survives a target/credential edit. A 'saved' push (create/rename)
+  // is not a redial and must not throw away the notification baseline.
+  const offConnections = globalThis.window?.hermesDesktop?.connections?.onChanged?.(({ connectionId, reason }) => {
+    // Re-adding a removed connection may reuse its id.
+    if (reason === 'saved' && invalidated?.removed && invalidated.connectionId === connectionId) {
+      invalidated = null
+    }
+    if (reason === 'saved' || connectionId !== $activeConnectionId.get()) {
+      return
+    }
+    const removed = reason === 'removed'
+    const sockets = new Set<HermesGateway>()
+    if (!removed) {
+      for (const profile of [...owners.keys(), $activeGatewayProfile.get()]) {
+        const { gateway } = gatewayRouteState(connectionId, profile)
+        if (gateway) {
+          sockets.add(gateway)
+        }
+      }
+    }
+    invalidated = { connectionId, removed, registry: removed ? null : $connectionsRegistry.get(), sockets }
+    onRoster()
+  })
+
   const unsubscribers = [
+    $gatewaySocketStates.listen(() => {
+      if (invalidated && !invalidated.removed) {
+        onRoster()
+      }
+    }),
     $gatewayState.listen(onScopeOrState),
-    $activeGatewayProfile.listen(onScopeOrState),
+    $activeGatewayProfile.listen(onRoster),
     $activeConnectionId.listen(onScopeOrState),
+    $profilesByConnection.listen(onRoster),
+    $connectionsRegistry.listen(onRoster),
     $changeEventsAvailable.listen(syncPoll),
     $sessionsChangeTick.listen(onTick)
   ]
@@ -346,27 +461,23 @@ export function watchInbox({ announce: raiseAlerts = true }: { announce?: boolea
   onScopeOrState()
 
   return () => {
+    offConnections?.()
     unsubscribers.forEach(unsubscribe => unsubscribe())
 
     if (tickTimer !== null) {
       clearTimeout(tickTimer)
     }
-
     if (pollTimer !== null) {
       clearInterval(pollTimer)
     }
   }
 }
 
-/** @internal Tests: forget scope, baseline and in-flight bookkeeping. */
 export function _resetInboxForTests(): void {
-  state = { scope: '', settled: null, pendingWrites: new Map() }
+  owners.clear()
+  queued.clear()
   inFlight = null
-  rerunRequested = false
+  invalidated = null
   announces = true
-  $inboxItems.set([])
-  $inboxUnreadCount.set(0)
-  $inboxAvailable.set(false)
-  $inboxLoaded.set(false)
-  $inboxLoadError.set(false)
+  publish()
 }

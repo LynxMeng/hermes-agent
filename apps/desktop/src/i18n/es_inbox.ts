@@ -5,9 +5,10 @@ export const esInbox: InboxCopy = {
   unreadCount: (count: number) => `${count} sin leer`,
   loading: 'Cargando la bandeja de entrada…',
   loadFailed: 'No se pudo cargar la bandeja de entrada',
+  partial: 'No se pudieron cargar todas las bandejas de entrada. Es posible que falten resultados.',
   emptyTitle: 'Aún no hay resultados',
   emptyDesc:
-    'Esta bandeja de entrada muestra los resultados que las tareas programadas de este perfil envían aquí. Consulta la configuración de entrega y las ejecuciones recientes de una tarea en Tareas programadas.',
+    'Esta bandeja de entrada muestra los resultados que las tareas programadas envían aquí. Consulta la configuración de entrega y las ejecuciones recientes de una tarea en Tareas programadas.',
   running: 'En curso',
   unread: 'Sin leer',
   noPreview: 'Terminó sin respuesta.',

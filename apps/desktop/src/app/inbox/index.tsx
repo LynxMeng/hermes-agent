@@ -7,54 +7,47 @@ import { useNavigate } from 'react-router'
 
 import { TitlebarIcon } from '@/app/shell/titlebar-icon'
 import { PageLoader } from '@/components/page-loader'
+import { AgentMark } from '@/components/ui/agent-mark'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { EmptyState } from '@/components/ui/empty-state'
 import { ErrorState } from '@/components/ui/error-state'
+import { ProfileGlyph } from '@/components/ui/profile-glyph'
 import { RowButton } from '@/components/ui/row-button'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
+import { resolveProfileColor } from '@/lib/profile-color'
 import { MINUTE, relativeTime } from '@/lib/time'
 import { cn } from '@/lib/utils'
+import { $activeConnectionId } from '@/store/connections'
 import {
   $inboxItems,
   $inboxLoaded,
   $inboxLoadError,
-  type InboxItem,
+  $inboxPartial,
+  $inboxProfiles,
+  $inboxUnreadCount,
   markInboxItemRead,
+  type OwnedInboxItem,
   refreshInbox
 } from '@/store/inbox'
 import { notifyError } from '@/store/notifications'
-import { $activeGatewayProfile } from '@/store/profile'
-import { forgetSessionOwnerHintsForSession, requestSessionResume } from '@/store/session'
+import { $profileColors, $profiles, profileLabel } from '@/store/profile'
 import { usePortalShell } from '@/store/shell-variant'
-import type { SessionInfo } from '@/types/hermes'
 
-import { openCronRun } from '../cron/open-cron-run'
 import { useRefreshHotkey } from '../hooks/use-refresh-hotkey'
-import { openSession } from '../open-session'
 import { PageSearchShell } from '../page-search-shell'
 import { PageHeader } from '../redesign/page-header'
 import { CRON_ROUTE } from '../routes'
 
-type InboxRun = Pick<SessionInfo, 'ended_at' | 'id' | 'last_active' | 'profile' | 'scheduler_owned' | 'source'>
+import { openInboxRun } from './open-inbox-run'
+
+export { inboxRun } from './open-inbox-run'
 
 type InboxViewProps = React.ComponentProps<'section'>
 
-/** The SessionInfo-shaped row `openCronRun` judges. A finished item is closed
- *  (writable: the first reply continues it). A running item is open and NOT
- *  scheduler-owned, which `isResumableCronRun` reads as view-only: the server
- *  converts only a finished item, so a live composer would just fail on send. */
-export function inboxRun(item: InboxItem, profile: string): InboxRun {
-  return {
-    ended_at: item.running ? null : item.delivered_at,
-    id: item.session_id,
-    last_active: item.delivered_at,
-    profile,
-    scheduler_owned: false,
-    source: 'cron'
-  }
-}
+const ALL_AGENTS = '*'
 
 function useMinuteClock(): number {
   const [now, setNow] = useState(() => Date.now())
@@ -68,14 +61,31 @@ function useMinuteClock(): number {
   return now
 }
 
+// A filter belongs to this view on this connection, not the active chat.
 export function InboxView(props: InboxViewProps) {
+  const connectionId = useStore($activeConnectionId)
+
+  return <ConnectionInbox key={connectionId} {...props} />
+}
+
+function ConnectionInbox(props: InboxViewProps) {
   const { locale, t } = useI18n()
   const navigate = useNavigate()
   const copy = t.inbox
-  const items = useStore($inboxItems)
+  const allItems = useStore($inboxItems)
+  const allUnread = useStore($inboxUnreadCount)
   const loaded = useStore($inboxLoaded)
   const loadError = useStore($inboxLoadError)
-  const profile = useStore($activeGatewayProfile)
+  const partial = useStore($inboxPartial)
+  const owners = useStore($inboxProfiles)
+  const profiles = useStore($profiles)
+  const colors = useStore($profileColors)
+  const labels = new Map(profiles.map(profile => [profile.name, profileLabel(profile)]))
+  const ownerLabel = (name: string) => labels.get(name) ?? profileLabel({ name })
+  const [filter, setFilter] = useState(ALL_AGENTS)
+  const selected = owners.includes(filter) ? filter : ALL_AGENTS
+  const items = selected === ALL_AGENTS ? allItems : allItems.filter(item => item.profile === selected)
+  const unread = selected === ALL_AGENTS ? allUnread : items.filter(item => item.unread).length
   const now = useMinuteClock()
   const [refreshing, setRefreshing] = useState(false)
 
@@ -95,17 +105,9 @@ export function InboxView(props: InboxViewProps) {
     void refreshInbox()
   }, [])
 
-  // The sidebar's door for an untagged (active-profile) row: an explicit
-  // resume, then focus it wherever it already is or load it into main.
-  const open = (item: InboxItem) => {
-    openCronRun(inboxRun(item, profile), id => {
-      forgetSessionOwnerHintsForSession(id)
-      requestSessionResume(id)
-      openSession(id, navigate)
-    })
-
-    if (item.unread) {
-      markInboxItemRead(item.session_id).catch(error => notifyError(error, copy.markReadFailed))
+  const open = (item: OwnedInboxItem) => {
+    if (openInboxRun(item, navigate) && item.unread) {
+      markInboxItemRead(item).catch(error => notifyError(error, copy.markReadFailed))
     }
   }
 
@@ -126,10 +128,40 @@ export function InboxView(props: InboxViewProps) {
     </Tip>
   )
 
+  const controls = (
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
+      {loaded && (
+        <>
+          <Select disabled={!owners.length} onValueChange={setFilter} value={selected}>
+            <SelectTrigger
+              aria-label={t.commandCenter.agentLabel}
+              className="max-w-44 min-w-0 text-xs [&>span:first-child]:truncate"
+              size="sm"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent align="end">
+              <SelectItem value={ALL_AGENTS}>{t.commandCenter.allAgents}</SelectItem>
+              {owners.map(name => (
+                <SelectItem key={name} value={name}>
+                  {ownerLabel(name)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <span aria-live="polite" className="text-xs text-(--ui-text-secondary) tabular-nums">
+            {copy.unreadCount(unread)}
+          </span>
+        </>
+      )}
+      {refreshControl}
+    </div>
+  )
+
   const body =
-    !loaded && loadError ? (
+    (!loaded && loadError) || (partial && !items.length) ? (
       <div className="grid h-full place-items-center px-6">
-        <ErrorState title={copy.loadFailed}>
+        <ErrorState title={partial ? copy.partial : copy.loadFailed}>
           <Button disabled={refreshing} onClick={() => void refresh()} size="sm" variant="outline">
             {t.common.retry}
           </Button>
@@ -152,9 +184,14 @@ export function InboxView(props: InboxViewProps) {
       </div>
     ) : (
       <div className="h-full overflow-y-auto [scrollbar-gutter:stable]">
+        {partial && (
+          <p className="mx-auto max-w-3xl px-3 pb-2 text-xs text-(--ui-text-secondary)" role="status">
+            {copy.partial}
+          </p>
+        )}
         <ul className="mx-auto flex max-w-3xl flex-col gap-2 px-3 pt-1 pb-3">
           {items.map(item => (
-            <li key={item.session_id}>
+            <li key={JSON.stringify([item.profile, item.session_id])}>
               <RowButton
                 className="flex w-full items-start gap-2.5 rounded-(--portal-radius-settings-card,var(--radius-xl)) bg-(--ui-bg-card) px-4 py-3 text-left hover:bg-[image:linear-gradient(var(--portal-surface-row-hover,var(--chrome-action-hover)),var(--portal-surface-row-hover,var(--chrome-action-hover)))] focus-visible:bg-[image:linear-gradient(var(--portal-surface-row-hover,var(--chrome-action-hover)),var(--portal-surface-row-hover,var(--chrome-action-hover)))] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring/40"
                 onClick={() => open(item)}
@@ -186,6 +223,22 @@ export function InboxView(props: InboxViewProps) {
                       {relativeTime(item.delivered_at * 1000, now, locale)}
                     </span>
                   </span>
+                  <span className="flex min-w-0 items-center gap-1.5 text-xs text-(--ui-text-secondary)">
+                    <AgentMark
+                      connectionId={item.connectionId}
+                      fallback={
+                        <ProfileGlyph
+                          aria-hidden
+                          color={resolveProfileColor(item.profile, colors)}
+                          isDefault={item.profile === 'default'}
+                          name={item.profile}
+                        />
+                      }
+                      profile={item.profile}
+                      size={16}
+                    />
+                    <span className="truncate">{ownerLabel(item.profile)}</span>
+                  </span>
                   <span className="line-clamp-2 text-xs leading-relaxed text-(--ui-text-tertiary)">
                     {item.preview || copy.noPreview}
                   </span>
@@ -197,14 +250,13 @@ export function InboxView(props: InboxViewProps) {
       </div>
     )
 
-  // The redesign's routed page: the same H1, description and rows as Library and Routines. Classic
-  // keeps the shared search shell (and its compact top strip) exactly as it was.
+  // Both shells share the filter; only the redesigned page uses the full header.
   if (portal) {
     return (
       <section {...props} aria-label={copy.title} className={cn('inbox-page', props.className)} data-page-surface="">
         <div className="inbox-stage page-stage">
           <PageHeader
-            actions={refreshControl}
+            actions={controls}
             description={items.length === 0 ? undefined : copy.emptyDesc}
             title={copy.title}
           />
@@ -218,8 +270,9 @@ export function InboxView(props: InboxViewProps) {
     <PageSearchShell
       {...props}
       searchHidden={items.length === 0}
-      searchTrailingAction={refreshControl}
+      searchTrailingAction={controls}
       tabs={[{ id: 'all', label: copy.title, meta: loaded ? items.length : null }]}
+      tabsAlign="start"
     >
       {body}
     </PageSearchShell>

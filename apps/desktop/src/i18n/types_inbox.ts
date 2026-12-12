@@ -6,6 +6,7 @@ export interface InboxCopy {
   loading: string
   /** First list failed; shown above a Retry button. */
   loadFailed: string
+  partial: string
   emptyTitle: string
   emptyDesc: string
   /** Chip on a run the scheduler is still executing. */
