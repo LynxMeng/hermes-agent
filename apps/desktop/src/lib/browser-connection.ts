@@ -28,6 +28,8 @@ import { browserLaunchProfileOrDefault } from '@/lib/platform'
 import { shellCopy } from '@/lib/shell-copy'
 import { withTimeout } from '@/lib/with-timeout'
 
+import { rosterProfilesFromApi } from '../../electron/roster-profile-metadata'
+
 /** The serving origin is the only connection a browser-hosted Desktop has. */
 export function requireBrowserConnection(connectionId?: null | string): void {
   const requested = connectionId?.trim() || LOCAL_CONNECTION_ID
@@ -147,14 +149,14 @@ export function createBrowserConnectionBridge({
   const reachesSocket = (profile?: null | string) => !ridesWithProfile(profile) || served.serves(profile)
 
   const getProfiles = async () => {
-    const result = await api<{ profiles?: { name?: string }[] }>({ path: '/api/profiles' })
+    const result = await api<{ profiles?: unknown[] }>({ path: '/api/profiles' })
 
-    return [...new Set((result.profiles || []).map(profile => String(profile.name || '').trim()).filter(Boolean))]
+    return rosterProfilesFromApi(result.profiles || [])
   }
 
   // The list read in flight. Both mounted pickers read the roster on the same list refresh, so
   // concurrent callers share it; it is dropped once it settles, so no answer outlives its read.
-  let profilesRead: null | Promise<string[]> = null
+  let profilesRead: null | ReturnType<typeof getProfiles> = null
 
   const readProfiles = (join: boolean) => {
     if (join && profilesRead) {
@@ -179,7 +181,7 @@ export function createBrowserConnectionBridge({
   // starts a read of its own, for a caller that needs a list newer than the read in flight.
   const installedProfiles = async (join = true) => {
     const profiles = await readProfiles(join)
-    await served.refresh(profiles)
+    await served.refresh([...profiles.keys()])
 
     return profiles
   }
@@ -312,13 +314,14 @@ export function createBrowserConnectionBridge({
 
       return {
         agents: [
-          ...profiles.map(profile => ({
+          ...Array.from(profiles, ([profile, profileMetadata]) => ({
             connectionId: LOCAL_CONNECTION_ID,
             connectionKind: 'local' as const,
             connectionLabel,
             // A real 'hermes' profile keeps @hermes; the default answers to @default then.
-            handle: profile === 'default' && !profiles.includes('hermes') ? 'hermes' : profile,
+            handle: profile === 'default' && !profiles.has('hermes') ? 'hermes' : profile,
             profile,
+            profileMetadata,
             targetProfile: profile,
             // Installed here, so listed, but served elsewhere or nowhere.
             ...(reachesSocket(profile) ? {} : { reachable: false as const })
@@ -422,10 +425,10 @@ export function createBrowserConnectionBridge({
       return getGatewayWsUrl(payload.profile, options)
     },
     getProfileRoutes: async (profiles: string[]) => {
-      const available = new Set((await installedProfiles()).filter(reachesSocket))
+      const available = await installedProfiles()
 
       return [...new Set(profiles.map(profile => profile.trim() || 'default'))]
-        .filter(profile => available.has(profile))
+        .filter(profile => available.has(profile) && reachesSocket(profile))
         .map(profile => ({
           connectionId: LOCAL_CONNECTION_ID,
           mode: 'local' as const,

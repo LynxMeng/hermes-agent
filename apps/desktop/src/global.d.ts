@@ -11,6 +11,7 @@ import type { MachineProfile } from '../electron/machine-profile'
 import type { HermesNotification } from '../electron/notification-types'
 import type { KeepAwakeMode } from '../electron/power-save'
 import type { PresenceSnapshot } from '../electron/presence'
+import type { RosterProfileMetadata } from '../electron/roster-profile-metadata'
 import type { UpdateHoldWire } from '../electron/update-hold-types'
 import type { UpdateRunReport } from '../electron/updater/update-metrics'
 import type { UserDeviceBridge } from '../electron/user-device/bridge-types'
@@ -1506,13 +1507,10 @@ export interface DesktopRosterAgent {
   profile: string
   targetProfile?: string
   handle: string
-  /** Credential-free `/api/profiles` fields Electron enumerates for this row.
+  /** Credential-free `/api/profiles` fields enumerated for this row.
    *  The only source of another machine's title/display name — the renderer's
    *  own profile list answers for the active gateway alone. */
-  profileMetadata?: {
-    display_name?: string
-    title?: string
-  }
+  profileMetadata?: RosterProfileMetadata
   // False when this source lists the profile but does not serve it.
   // Absent means the source's own reachable flag.
   reachable?: boolean

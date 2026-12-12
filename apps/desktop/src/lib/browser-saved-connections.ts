@@ -18,6 +18,8 @@ import {
 } from '@/lib/browser-transport'
 import { BACKEND_BOOT_WAIT_TIMEOUT_MS, withTimeout } from '@/lib/with-timeout'
 
+import { type RosterProfileMetadata, rosterProfilesFromApi } from '../../electron/roster-profile-metadata'
+
 /**
  * This machine's saved gateway connections, browser side: the ONE list native Desktop keeps
  * (`hermes_cli/gateway_connections.py`), read and written over `/api/gateway-connections`, so the
@@ -341,19 +343,17 @@ export function createBrowserSavedConnections({
 
   // `background`: the roster's poll, which must not wake a sleeping Hermes Cloud machine.
   const installedProfiles = async (connectionId: string, timeoutMs: number, background = false) => {
-    const result = await browserApi<{ profiles?: { name?: string }[] }>(bootstrapFor(connectionId), {
+    const result = await browserApi<{ profiles?: unknown[] }>(bootstrapFor(connectionId), {
       path: '/api/profiles',
       timeoutMs,
       ...(background ? { passive: true } : {})
     })
 
-    const names = [
-      ...new Set((result?.profiles || []).map(profile => String(profile.name || '').trim()).filter(Boolean))
-    ]
+    const profiles = rosterProfilesFromApi(result?.profiles || [])
 
-    await servedFor(connectionId).refresh(names)
+    await servedFor(connectionId).refresh([...profiles.keys()])
 
-    return names
+    return profiles
   }
 
   // A profile created there since the last roster read is missing from the set, or was read as
@@ -375,10 +375,10 @@ export function createBrowserSavedConnections({
   const rosterAgents = async (connectionId: string): Promise<DesktopRosterAgent[]> => {
     const row = gateway(connectionId)
     const timeoutMs = row?.kind === 'ssh' ? SSH_RELAYED_ROSTER_TIMEOUT_MS : RELAYED_ROSTER_TIMEOUT_MS
-    let names: string[]
+    let profiles: Map<string, RosterProfileMetadata>
 
     try {
-      names = await withTimeout(
+      profiles = await withTimeout(
         installedProfiles(connectionId, timeoutMs, true),
         timeoutMs,
         `${row?.label ?? connectionId} did not answer`
@@ -396,12 +396,13 @@ export function createBrowserSavedConnections({
       throw error
     }
 
-    return names.map(profile => ({
+    return Array.from(profiles, ([profile, profileMetadata]) => ({
       connectionId,
       connectionKind: row?.kind ?? 'remote',
       connectionLabel: row?.label ?? connectionId,
       handle: profile,
       profile,
+      profileMetadata,
       targetProfile: profile,
       // Installed there, so listed, but served by another gateway or parked.
       ...(serves(connectionId, profile) ? {} : { reachable: false as const })
