@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Callable, Optional
@@ -327,6 +328,59 @@ def _plural(count: int) -> str:
     return "s" if count != 1 else ""
 
 
+def _as_finite_float(value: Any) -> Optional[float]:
+    """Numeric payload field as float: numbers and numeric strings (the Codex spend-control
+    limit/used/remaining arrive as strings). Bool/NaN/inf and anything unparseable is None,
+    never an exception."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        if not (value := value.strip()):
+            return None
+    elif not _is_num(value):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _format_credit_amount(value: float) -> str:
+    text = f"{value:,.2f}"
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _codex_spend_control_usage(payload: dict) -> tuple[Optional[AccountUsageWindow], Optional[str]]:
+    """Business/Enterprise workspace spend controls (#169789): wham/usage returns no rate_limit
+    windows and no credits balance for these plans; the per-user budget is
+    ``spend_control.individual_limit``. Returns the window + detail line to add to the snapshot,
+    either possibly None when the fields are missing or malformed."""
+    spend_control = payload.get("spend_control")
+    individual = spend_control.get("individual_limit") if isinstance(spend_control, dict) else None
+    if not isinstance(individual, dict):
+        return None, None
+    used, limit = _as_finite_float(individual.get("used")), _as_finite_float(individual.get("limit"))
+    used_percent = _as_finite_float(individual.get("used_percent"))
+    if used_percent is None and used is not None and limit is not None and limit > 0:
+        used_percent = used / limit * 100
+    if spend_control.get("reached") is True:
+        # The snapshot has no exhausted flag: an account-scope window at 100% is the
+        # exhausted signal every surface already renders.
+        used_percent = max(used_percent or 0.0, 100.0)
+    window = None
+    if used_percent is not None:
+        window = AccountUsageWindow(
+            label="Workspace credits",
+            used_percent=min(100.0, max(0.0, used_percent)),
+            reset_at=_parse_dt(individual.get("reset_at")),
+        )
+    detail = None
+    if used is not None and limit is not None:
+        detail = f"Credits: {_format_credit_amount(used)} / {_format_credit_amount(limit)} used"
+    return window, detail
+
+
 def _fetch_codex_account_usage(
     base_url: Optional[str] = None, api_key: Optional[str] = None,
 ) -> Optional[AccountUsageSnapshot]:
@@ -377,6 +431,11 @@ def _fetch_codex_account_usage_impl(
         details.append(f"Credits balance: ${float(balance):.2f}")
     elif credits.get("has_credits") and credits.get("unlimited"):
         details.append("Credits balance: unlimited")
+    spend_window, spend_detail = _codex_spend_control_usage(payload)
+    if spend_window is not None:
+        windows.append(spend_window)
+    if spend_detail is not None:
+        details.append(spend_detail)
     return _snapshot("openai-codex", "usage_api", windows, details, plan=_title_case_slug(payload.get("plan_type")),
                      identity=_codex_snapshot_identity(token), raw=payload)
 

@@ -182,6 +182,92 @@ def test_codex_invalid_payload_fails_closed(monkeypatch):
     assert snapshot is None
 
 
+def _codex_business_spend_payload(**spend_control_overrides):
+    """#169789: Business/Enterprise wham/usage — no rate_limit windows, no credits
+    balance; the per-user budget lives in spend_control.individual_limit, with
+    limit/used/remaining as strings and used_percent/reset_at as numbers."""
+    spend_control = {
+        "reached": False,
+        "individual_limit": {
+            "source": "workspace_spend_controls",
+            "unit": "credit",
+            "limit": "5000",
+            "used": "1228.96",
+            "remaining": "3771.04",
+            "used_percent": 25,
+            "remaining_percent": 75,
+            "reset_after_seconds": 1522177,
+            "reset_at": 1798761601,
+        },
+    }
+    spend_control.update(spend_control_overrides)
+    return {
+        "plan_type": "business",
+        "rate_limit": None,
+        "credits": {"has_credits": False, "balance": None},
+        "spend_control": spend_control,
+    }
+
+
+def test_codex_business_spend_control_individual_limit_shown(monkeypatch):
+    snapshot, _ = _explicit_creds_snapshot(monkeypatch, _codex_business_spend_payload())
+    assert snapshot is not None
+    assert snapshot.plan == "Business"
+    assert [(w.label, w.used_percent) for w in snapshot.windows] == [("Workspace credits", 25.0)]
+    assert snapshot.windows[0].reset_at is not None
+    assert int(snapshot.windows[0].reset_at.timestamp()) == 1798761601
+    assert "Credits: 1,228.96 / 5,000 used" in snapshot.details
+    assert snapshot.available
+
+
+def test_codex_spend_control_reached_marks_window_exhausted(monkeypatch):
+    snapshot, _ = _explicit_creds_snapshot(
+        monkeypatch, _codex_business_spend_payload(reached=True))
+    assert snapshot is not None
+    assert [(w.label, w.used_percent) for w in snapshot.windows] == [("Workspace credits", 100.0)]
+
+
+def test_codex_spend_control_derives_percent_from_used_and_limit(monkeypatch):
+    payload = _codex_business_spend_payload()
+    del payload["spend_control"]["individual_limit"]["used_percent"]
+    payload["spend_control"]["individual_limit"].update(used="2500", limit="5000")
+    snapshot, _ = _explicit_creds_snapshot(monkeypatch, payload)
+    assert snapshot is not None
+    assert [(w.label, w.used_percent) for w in snapshot.windows] == [("Workspace credits", 50.0)]
+    assert "Credits: 2,500 / 5,000 used" in snapshot.details
+
+
+def test_codex_spend_control_malformed_fields_do_not_crash(monkeypatch):
+    # Wrong container types: nothing to show, but the snapshot still returns.
+    for spend_control in ("nope", {"individual_limit": ["nope"]}, {"individual_limit": None}):
+        snapshot, _ = _explicit_creds_snapshot(
+            monkeypatch, {"plan_type": "business", "spend_control": spend_control})
+        assert snapshot is not None
+        assert snapshot.windows == ()
+        assert snapshot.details == ()
+    # Unparseable numbers (incl. bool/NaN percents) are dropped, not raised on.
+    payload = _codex_business_spend_payload()
+    payload["spend_control"]["individual_limit"].update(
+        used_percent="abc", used="many", limit=None)
+    snapshot, _ = _explicit_creds_snapshot(monkeypatch, payload)
+    assert snapshot is not None
+    assert snapshot.windows == ()
+    assert snapshot.details == ()
+    for bad_percent in (True, float("nan"), float("inf")):
+        payload = _codex_business_spend_payload()
+        payload["spend_control"]["individual_limit"]["used_percent"] = bad_percent
+        snapshot, _ = _explicit_creds_snapshot(monkeypatch, payload)
+        assert snapshot is not None
+        # Falls back to used/limit instead of trusting the bad percent.
+        assert snapshot.windows[0].used_percent == pytest.approx(1228.96 / 5000 * 100)
+    # A numeric-string percent parses like the string limit/used fields.
+    payload = _codex_business_spend_payload()
+    payload["spend_control"]["individual_limit"]["used_percent"] = "25"
+    snapshot, _ = _explicit_creds_snapshot(monkeypatch, payload)
+    assert snapshot is not None
+    assert snapshot.windows[0].used_percent == 25.0
+
+
 def test_codex_usage_account_id_read_failure_keeps_singleton_token(monkeypatch, codex_usage_payload):
     """When the resolver succeeds but the separate account_id read raises, the
     working singleton token must still be used (best-effort account_id), NOT
