@@ -9,13 +9,14 @@ const { dispatchNativeNotification, notify, requestGatewayForAgent } = vi.hoiste
 
 vi.mock('@/app/routes', () => ({ INBOX_ROUTE: '/inbox' }))
 vi.mock('@/store/connections', () => ({ $activeConnectionId: atom<null | string>('local') }))
-vi.mock('@/store/gateway', () => ({ requestGatewayForAgent }))
+vi.mock('@/store/gateway', () => ({ $activeGatewayRoute: atom('default'), requestGatewayForAgent }))
 vi.mock('@/store/profile', () => ({ $activeGatewayProfile: atom('default') }))
 vi.mock('@/store/session', () => ({ $gatewayState: atom('open') }))
 vi.mock('@/store/native-notifications', () => ({ dispatchNativeNotification }))
 vi.mock('@/store/notifications', () => ({ notify }))
 
 import { $activeConnectionId as activeConnectionId } from '@/store/connections'
+import { $activeGatewayRoute } from '@/store/gateway'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $gatewayState } from '@/store/session'
 
@@ -56,6 +57,7 @@ function serveList(items: InboxItem[]) {
 beforeEach(() => {
   $activeConnectionId.set('local')
   $activeGatewayProfile.set('default')
+  $activeGatewayRoute.set('default')
   $gatewayState.set('open')
   _resetInboxForTests()
   dispatchNativeNotification.mockReset()
@@ -154,6 +156,9 @@ describe('inbox store', () => {
   it('routes inbox.list and inbox.read through the active connection, not the profile name alone', async () => {
     $activeConnectionId.set('homelab')
     $activeGatewayProfile.set('marina')
+    // Marina's own socket is the active route: it already names her profile,
+    // so no explicit profile param rides along.
+    $activeGatewayRoute.set('marina')
     serveList([item('a')])
     await refreshInbox()
     requestGatewayForAgent.mockResolvedValueOnce({})
@@ -161,6 +166,29 @@ describe('inbox store', () => {
 
     expect(requestGatewayForAgent).toHaveBeenNthCalledWith(1, 'homelab', 'marina', 'inbox.list', { limit: 200 })
     expect(requestGatewayForAgent).toHaveBeenNthCalledWith(2, 'homelab', 'marina', 'inbox.read', {
+      read: true,
+      session_id: 'a'
+    })
+  })
+
+  it('names the shown profile explicitly while it rides the shared primary socket (#169816)', async () => {
+    // One host gateway serves every profile: the window shows `personal`
+    // while the active route stays on the primary (`default`). Without an
+    // explicit profile param the request resolves against the primary's
+    // authority and the shown profile's Inbox reads as empty.
+    $activeGatewayProfile.set('personal')
+    $activeGatewayRoute.set('default')
+    serveList([item('a')])
+    await refreshInbox()
+    requestGatewayForAgent.mockResolvedValueOnce({})
+    await markInboxItemRead('a')
+
+    expect(requestGatewayForAgent).toHaveBeenNthCalledWith(1, 'local', 'personal', 'inbox.list', {
+      limit: 200,
+      profile: 'personal'
+    })
+    expect(requestGatewayForAgent).toHaveBeenNthCalledWith(2, 'local', 'personal', 'inbox.read', {
+      profile: 'personal',
       read: true,
       session_id: 'a'
     })

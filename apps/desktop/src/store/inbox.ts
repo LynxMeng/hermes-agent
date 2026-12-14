@@ -1,8 +1,12 @@
 /**
  * Inbox: finished scheduled-job (cron) runs, newest first, with a backend read
  * state. The gateway is the authority (`inbox.list` / `inbox.read`, profile
- * scoped); these atoms are a cache of the ACTIVE profile's inbox on the active
- * connection.
+ * scoped); these atoms are a cache of the SHOWN profile's inbox on the active
+ * connection. The shown profile can ride the shared primary socket (one host
+ * gateway serving every profile, route still on the primary), so requests
+ * name it explicitly whenever it differs from the route's profile — without
+ * the param they resolve against the primary's authority and the shown
+ * profile's Inbox reads as empty (#169816).
  *
  * Read state is the backend session-unread watermark, so opening the run
  * anywhere (sidebar, another surface) clears it too; the next refresh shows
@@ -20,7 +24,7 @@ import { INBOX_ROUTE } from '@/app/routes'
 import { translateNow } from '@/i18n'
 import { isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { $activeConnectionId } from '@/store/connections'
-import { requestGatewayForAgent } from '@/store/gateway'
+import { $activeGatewayRoute, requestGatewayForAgent } from '@/store/gateway'
 import { recordIaAction } from '@/store/ia-metrics'
 import {
   $changeEventsAvailable,
@@ -91,15 +95,33 @@ let rerunRequested = false
 
 interface InboxScope {
   connectionId: null | string
+  /** The shown profile (`$activeGatewayProfile`): whose Inbox this is. */
   profile: string
   scope: string
+  /** Explicit `profile` request param, set only while the shown profile
+   *  rides another profile's socket (the shared primary). Null when the
+   *  active route already serves the shown profile: its socket names the
+   *  profile itself, and a dedicated backend (an SSH alias, say) may not
+   *  interpret the Desktop key as a backend scope at all. */
+  sharedProfile: null | string
+}
+
+function profileKey(profile: string): string {
+  return profile.trim() || 'default'
 }
 
 function currentScope(): InboxScope {
   const connectionId = $activeConnectionId.get() ?? null
   const profile = $activeGatewayProfile.get()
+  const shown = profileKey(profile)
+  const sharedProfile = shown === profileKey($activeGatewayRoute.get()) ? null : shown
 
-  return { connectionId, profile, scope: `${connectionId ?? ''}\u0000${profile}` }
+  return { connectionId, profile, scope: `${connectionId ?? ''}\u0000${profile}`, sharedProfile }
+}
+
+/** Params naming the shown profile on a shared socket; empty otherwise. */
+function scopeParams({ sharedProfile }: InboxScope): { profile?: string } {
+  return sharedProfile ? { profile: sharedProfile } : {}
 }
 
 /** A reply belongs on screen only while its scope is both the cached one and
@@ -190,13 +212,15 @@ function commit(response: InboxListResponse): void {
 }
 
 async function fetchOnce(): Promise<void> {
-  const { connectionId, profile, scope } = currentScope()
+  const inboxScope = currentScope()
+  const { connectionId, profile, scope } = inboxScope
 
   enterScope(scope)
 
   try {
     const response = await requestGatewayForAgent<InboxListResponse>(connectionId, profile, 'inbox.list', {
-      limit: INBOX_LIST_LIMIT
+      limit: INBOX_LIST_LIMIT,
+      ...scopeParams(inboxScope)
     })
 
     if (isLive(scope)) {
@@ -259,7 +283,8 @@ function paintUnread(sessionId: string, unread: boolean): boolean {
 /** Mark one run read (or unread): paint now, write `inbox.read`, roll back if
  *  the backend refuses. No-op when the row is unknown or already in that state. */
 export async function markInboxItemRead(sessionId: string, read = true): Promise<void> {
-  const { connectionId, profile, scope } = currentScope()
+  const inboxScope = currentScope()
+  const { connectionId, profile, scope } = inboxScope
 
   if (state.scope !== scope || !paintUnread(sessionId, !read)) {
     return
@@ -269,6 +294,7 @@ export async function markInboxItemRead(sessionId: string, read = true): Promise
 
   try {
     await requestGatewayForAgent<InboxReadResponse>(connectionId, profile, 'inbox.read', {
+      ...scopeParams(inboxScope),
       read,
       session_id: sessionId
     })
@@ -338,6 +364,10 @@ export function watchInbox({ announce: raiseAlerts = true }: { announce?: boolea
   const unsubscribers = [
     $gatewayState.listen(onScopeOrState),
     $activeGatewayProfile.listen(onScopeOrState),
+    // The route can move under an unchanged shown profile (its dedicated
+    // socket lands, or it falls back to riding the shared primary): the
+    // authority answering `inbox.list` changes with it, so refetch.
+    $activeGatewayRoute.listen(onScopeOrState),
     $activeConnectionId.listen(onScopeOrState),
     $changeEventsAvailable.listen(syncPoll),
     $sessionsChangeTick.listen(onTick)
