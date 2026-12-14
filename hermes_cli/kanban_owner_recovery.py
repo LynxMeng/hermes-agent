@@ -154,9 +154,14 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
       * every worker pid recorded for the run (``tasks.worker_pid``, its ``spawned`` and
         ``worker_bound`` events) is dead or recycled;
       * and the owner's own admission is SETTLED (``status='terminal'``) with at least one
-        recorded pid, or the host-local claim has EXPIRED with no heartbeat inside
+        recorded pid, or the claim has EXPIRED with no heartbeat inside
         ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS`` and the admission is settled or (pids
         recorded) the owner's process is gone.
+
+    The claim must be this host's, or carry a previous instantiation's epoch-qualified worker
+    fingerprint (#169750): a container recreate rotates the hostname in ``claim_lock``, and the
+    fingerprint is what proves that foreign-looking lock belongs to a dead instantiation
+    rather than a live peer. Legacy/UNVERIFIED fingerprints keep the host-local gate.
 
     A settled admission outranks the owner's liveness: the owner is usually the long-lived
     gateway, alive by design, and it settles a lost managed worker's admission without
@@ -167,7 +172,7 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     and the pause holds.
     """
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_dispatch import _worker_alive
+    from hermes_cli.kanban_db_dispatch import _previous_instantiation_fingerprint, _worker_alive
     if _latest_run_event(conn, task_id, 'worker_bound'):
         return False  # a bound run is the crash sweep's to book (bound_interpreter_gone)
     receipt = _owner_receipt(conn, task_id)
@@ -176,9 +181,12 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     row = conn.execute(
         "SELECT claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at "
         "FROM tasks WHERE id=?", (task_id,)).fetchone()
-    if row is None or not _host_local_lock(row['claim_lock']):
+    if row is None:
         return False
     pids = _run_worker_pids(conn, row, task_id)
+    if not _host_local_lock(row['claim_lock']) and not any(
+            _previous_instantiation_fingerprint(fingerprint) for _, fingerprint in pids):
+        return False
     if any(_worker_alive(pid, fingerprint) for pid, fingerprint in pids):
         return False
     admission = _admission_row(receipt)

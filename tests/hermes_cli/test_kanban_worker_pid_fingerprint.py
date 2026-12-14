@@ -27,9 +27,9 @@ def board(tmp_path, monkeypatch):
         conn.close()
 
 
-def _claimed_running(conn, *, pid: int, started_at, max_runtime=None) -> str:
+def _claimed_running(conn, *, pid: int, started_at, max_runtime=None, claimer=None) -> str:
     tid = kb.create_task(conn, title="job", assignee="worker", max_runtime_seconds=max_runtime)
-    kb.claim_task(conn, tid)
+    kb.claim_task(conn, tid, claimer=claimer)
     kbd._set_worker_pid(conn, tid, pid)
     old = int(time.time()) - 3600
     with kb.write_txn(conn):
@@ -149,3 +149,55 @@ def test_unverified_fingerprint_capture_never_authorizes_a_signal(board, monkeyp
     monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
     assert kb.release_stale_claims(conn, signal_fn=sig) == 1
     assert killed == [] and kb.get_task(conn, tid2).status == "ready"
+
+
+def test_previous_instantiation_row_is_reaped_after_hostname_rotation(board, monkeypatch):
+    """#169750: a container recreate rotates the hostname, so the dead worker's claim_lock no
+    longer carries this host's prefix and the crash sweep skipped the row forever. The
+    epoch-qualified fingerprint proves the worker belonged to the previous instantiation;
+    with the claim expired the row joins the sweep. The pid number itself is live here
+    (recycled by this instantiation) and must not be read as our worker."""
+    from gateway import drain_control
+
+    monkeypatch.setattr(drain_control, "current_instantiation_epoch", lambda: "current-boot:2")
+    conn = board
+    tid = _claimed_running(
+        conn, pid=os.getpid(), started_at="previous-boot:1|12345", claimer="old-container:4242")
+
+    assert tid in kbd.detect_crashed_workers(conn)
+    task = kb.get_task(conn, tid)
+    assert task.status == "ready" and task.worker_pid is None and task.claim_lock is None
+
+
+def test_previous_instantiation_row_with_live_claim_is_not_reaped(board, monkeypatch):
+    """The epoch proof alone does not reap: a previous-instantiation row whose claim has not
+    expired yet stays running (the TTL is what bounds a possibly-live foreign attempt)."""
+    from gateway import drain_control
+
+    monkeypatch.setattr(drain_control, "current_instantiation_epoch", lambda: "current-boot:2")
+    conn = board
+    tid = _claimed_running(
+        conn, pid=os.getpid(), started_at="previous-boot:1|12345", claimer="old-container:4242")
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ?",
+                     (int(time.time()) + 3600, tid))
+
+    assert kbd.detect_crashed_workers(conn) == []
+    assert kb.get_task(conn, tid).status == "running"
+
+
+@pytest.mark.parametrize(
+    "started_at", [None, kbd.UNVERIFIED_WORKER_FINGERPRINT], ids=["legacy", "unverified"])
+def test_foreign_host_row_without_epoch_proof_is_not_reaped(board, monkeypatch, started_at):
+    """Legacy (NULL) and UNVERIFIED fingerprints carry no epoch, so nothing proves the foreign
+    hostname is a previous instantiation rather than a live peer: the host-local gate holds
+    even with the claim expired."""
+    from gateway import drain_control
+
+    monkeypatch.setattr(drain_control, "current_instantiation_epoch", lambda: "current-boot:2")
+    conn = board
+    tid = _claimed_running(
+        conn, pid=os.getpid(), started_at=started_at, claimer="old-container:4242")
+
+    assert kbd.detect_crashed_workers(conn) == []
+    assert kb.get_task(conn, tid).status == "running"

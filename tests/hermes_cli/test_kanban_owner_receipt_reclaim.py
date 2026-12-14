@@ -187,12 +187,16 @@ def test_dead_attempt_behind_an_unresolved_receipt_is_named_and_reclaimed(board)
     # that may still be executing: its admission is still ``started``.
     dict(heartbeat_age=300, admission=("started", None)),                                    # fresh heartbeat
     dict(expires_age_seconds=-3600, admission=("started", None)),                            # live claim
-    dict(lock_host="some-other-host"),                                                       # foreign host
+    # A foreign host whose fingerprint carries no epoch proof (legacy NULL / UNVERIFIED) may be
+    # a live peer sharing the board; an epoch-qualified previous-instantiation row is reclaimed
+    # instead (see the hostname-rotation tests below, #169750).
+    dict(lock_host="some-other-host", worker_fingerprint=None),                              # foreign host, legacy
+    dict(lock_host="some-other-host", worker_fingerprint=kbd.UNVERIFIED_WORKER_FINGERPRINT),  # foreign, unverified
     dict(owner_pid=os.getpid(), owner_birth=None, admission=("started", None)),               # live owner in flight
     dict(record_worker_pid=False, admission=("started", None)),                              # no pid recorded
     dict(record_worker_pid=False, expires_age_seconds=-3600),                                # no pid yet, settled
-], ids=["live-worker", "live-bound", "fresh-heartbeat", "live-claim", "foreign-host", "live-owner", "no-pid",
-        "no-pid-live-claim"])
+], ids=["live-worker", "live-bound", "fresh-heartbeat", "live-claim", "foreign-host-legacy",
+        "foreign-host-unverified", "live-owner", "no-pid", "no-pid-live-claim"])
 def test_the_pause_still_holds_every_attempt_that_may_be_alive(board, shape):
     """Missing evidence is never proof: reclaiming beside a possibly-live attempt repeats its effects."""
     board.dead_attempt("t_ghost", **shape)
@@ -367,3 +371,54 @@ def test_started_owner_admission_without_worker_pid_holds_claim_until_settled(bo
     )
     assert kb.release_stale_claims(board.conn) == 1
     assert board.state("t_nopid_live")["status"] == "ready"
+
+
+# --- #169750: hostname rotation must not strand a previous instantiation's owner-bound card --
+
+def _pin_current_epoch(monkeypatch):
+    from gateway import drain_control
+
+    # FINGERPRINT's epoch is some earlier boot; pin "now" so the mismatch is explicit.
+    monkeypatch.setattr(drain_control, "current_instantiation_epoch", lambda: "current-boot:2")
+
+
+def test_previous_instantiation_owner_attempt_is_reclaimed_after_hostname_rotation(board, monkeypatch):
+    """The claim_lock carries the previous container's hostname, so the host-local gate in
+    ``owner_attempt_provably_over`` held the pause forever. The epoch-qualified fingerprint
+    proves the worker belonged to that dead instantiation; the settled admission still governs."""
+    _pin_current_epoch(monkeypatch)
+    board.dead_attempt("t_prev", lock_host="old-container")
+    assert owner_reclaim_paused(board.conn, "t_prev") is True
+    assert owner_attempt_provably_over(board.conn, "t_prev") is True
+    assert kb.release_stale_claims(board.conn) == 1
+    row = board.state("t_prev")
+    assert (row["status"], row["claim_lock"], row["worker_pid"]) == ("ready", None, None)
+
+
+def test_previous_instantiation_owner_attempt_joins_the_crash_sweep(board, monkeypatch):
+    """Same row through ``detect_crashed_workers``: expired claim + previous-epoch fingerprint
+    joins the dead-worker sweep despite the rotated hostname."""
+    _pin_current_epoch(monkeypatch)
+    board.dead_attempt("t_prev", lock_host="old-container")
+    # A bound run stays the crash sweep's to book; its bound interpreter's fingerprint is from
+    # the same dead instantiation, so the sweep must not skip it for the rotated hostname.
+    board.dead_attempt("t_prev_bound", lock_host="old-container", worker_bound=True)
+    assert sorted(kbd.detect_crashed_workers(board.conn)) == ["t_prev", "t_prev_bound"]
+    assert board.state("t_prev")["status"] == "ready"
+    assert board.state("t_prev_bound")["status"] == "ready"
+
+
+def test_previous_instantiation_owner_attempt_still_needs_an_expired_stale_claim(board, monkeypatch):
+    """The epoch proof only replaces the host-local gate: an unsettled admission with a live
+    claim, or with a fresh heartbeat, still holds the card."""
+    _pin_current_epoch(monkeypatch)
+    board.dead_attempt("t_live_claim", lock_host="old-container",
+                       expires_age_seconds=-3600, admission=("started", None))
+    board.dead_attempt("t_fresh_hb", lock_host="old-container",
+                       heartbeat_age=300, admission=("started", None))
+    for tid in ("t_live_claim", "t_fresh_hb"):
+        assert owner_attempt_provably_over(board.conn, tid) is False
+    assert kb.release_stale_claims(board.conn) == 0
+    assert kbd.detect_crashed_workers(board.conn) == []
+    assert board.state("t_live_claim")["status"] == "running"
+    assert board.state("t_fresh_hb")["status"] == "running"

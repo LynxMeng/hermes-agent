@@ -345,6 +345,29 @@ def _process_fingerprint(pid: int) -> Optional[str]:
     return f"{current_instantiation_epoch()}|{start}"
 
 
+def _previous_instantiation_fingerprint(started_at) -> bool:
+    """True when ``started_at`` is an epoch-qualified fingerprint from a PREVIOUS instantiation.
+
+    ``"<epoch>|<start>"`` with a non-empty epoch that differs from this instantiation's proves
+    the fingerprinted process cannot be running here. A container recreate / reboot rotates
+    both the hostname inside ``claim_lock`` and the epoch, so this is the evidence that lets a
+    previous instantiation's row join the host-local reclaim paths instead of being skipped
+    forever for carrying the old hostname (#169750). Legacy (NULL), UNVERIFIED, integer, and
+    epoch-less fingerprints prove nothing — that row may belong to a live peer sharing the
+    board — and an unreadable current epoch (``""``) disables the proof."""
+    if not isinstance(started_at, str):
+        return False
+    epoch, sep, start = started_at.partition("|")
+    if not sep or not epoch or not start:
+        return False
+    try:
+        from gateway.drain_control import current_instantiation_epoch
+        current = current_instantiation_epoch()
+    except Exception:
+        return False
+    return bool(current) and epoch != current
+
+
 def _worker_alive(pid: Optional[int], started_at) -> bool:
     """True when ``pid`` is live AND is still the worker we spawned. ``started_at`` is the fingerprint
     recorded by ``_set_worker_pid``; after a reboot (or any PID recycle) an unrelated process can own
@@ -1132,11 +1155,17 @@ class _CrashSweep:
 
 
 def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> _CrashSweep:
-    """Release every host-local ``running`` task whose worker PID is dead."""
+    """Release every host-local ``running`` task whose worker PID is dead.
+
+    A previous instantiation's row joins the sweep too (#169750): a container recreate rotates
+    the hostname in ``claim_lock``, so the host-prefix gate alone strands the card ``running``
+    forever. Its epoch-qualified fingerprint proves the worker cannot be running here, and an
+    expired claim bounds the attempt the way it does for any foreign lock; legacy/UNVERIFIED
+    fingerprints keep the host-local gate."""
     sweep = _CrashSweep()
     with _kb.write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
+            "SELECT id, worker_pid, worker_started_at, claim_lock, claim_expires, started_at, assignee "
             "FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
@@ -1145,7 +1174,10 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
         for row in rows:
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
-                continue
+                expires = _kb._to_epoch(_kb._row_get(row, "claim_expires"))
+                if not (_previous_instantiation_fingerprint(_kb._row_get(row, "worker_started_at"))
+                        and expires is not None and expires < time.time()):
+                    continue
             # Launch-window grace so a freshly-spawned worker isn't reclaimed
             # before its PID is visible on /proc.
             started_at = _kb._to_epoch(_kb._row_get(row, "started_at"))
@@ -1293,7 +1325,9 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     """Reclaim ``running`` tasks whose worker PID is no longer alive.
 
     Restores the source phase immediately (no waiting for the claim TTL), for
-    tasks claimed by *this host* only — other hosts' PIDs are meaningless.
+    tasks claimed by *this host* — other hosts' PIDs are meaningless — plus a
+    previous instantiation's expired-claim rows, whose epoch-qualified
+    fingerprint proves the worker dead despite the rotated hostname (#169750).
     Clean exit while ``running`` is a protocol violation with a bounded
     violation-only retry budget; ``KANBAN_RATE_LIMIT_EXIT_CODE`` is a quota
     wall, released WITHOUT counting a failure and surfaced via the
