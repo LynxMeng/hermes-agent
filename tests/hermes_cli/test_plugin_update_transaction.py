@@ -297,6 +297,9 @@ def test_an_installed_tree_this_process_cannot_read_is_refused_before_anything_m
 def test_dashboard_refuses_unlistable_plugin_before_staging(installed, entry, monkeypatch):
     """#168540: deny directory listing on a real install without changing access to its files."""
     import tempfile
+    import win32api
+    import win32con
+    import win32security
     from hermes_cli import plugins_cmd
 
     _root, home, repo, target, state = installed
@@ -315,13 +318,23 @@ def test_dashboard_refuses_unlistable_plugin_before_staging(installed, entry, mo
         return str(path)
 
     monkeypatch.setattr(tempfile, "mkdtemp", observe)
+    # Elevated runners can list a denied directory via backup semantics. Temporarily
+    # disable those privileges in this test process and restore them on exit.
+    token = win32security.OpenProcessToken(
+        win32api.GetCurrentProcess(), win32con.TOKEN_ADJUST_PRIVILEGES | win32con.TOKEN_QUERY)
+    disabled = [(win32security.LookupPrivilegeValue(None, name), 0)
+                for name in ("SeBackupPrivilege", "SeRestorePrivilege")]
     # Deny FILE_LIST_DIRECTORY on just this disposable entry. No inheritance flags.
     subprocess.run(["icacls", str(locked), "/deny", "*S-1-1-0:(RD)"], check=True)
     try:
-        with pytest.raises(PermissionError) as denied:
-            os.listdir(locked)
-        assert denied.value.winerror == 5
-        result = plugins_cmd.dashboard_update_user_plugin("transactional")
+        previous = win32security.AdjustTokenPrivileges(token, False, disabled)
+        try:
+            with pytest.raises(PermissionError) as denied:
+                os.listdir(locked)
+            assert denied.value.winerror == 5
+            result = plugins_cmd.dashboard_update_user_plugin("transactional")
+        finally:
+            win32security.AdjustTokenPrivileges(token, False, previous)
     finally:
         subprocess.run(["icacls", str(locked), "/remove:d", "*S-1-1-0"], check=True)
 
