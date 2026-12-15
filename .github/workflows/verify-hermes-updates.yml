@@ -1,0 +1,115 @@
+name: Upstream update regressions
+on:
+  push:
+    branches: ['verify/hermes-updates-e47564f4*']
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: 'PR ${{ matrix.pr }} on ${{ matrix.os }}'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: '168732'
+            os: ubuntu-24.04
+            head: 3da089b5f45ee1158fe53e806cdd87ed0d4910a9
+            tree: 12643f110c2715dff465e125bf7e940f9dfe2b13
+          - pr: '168677'
+            os: ubuntu-24.04
+            head: 5836b20c97188c186418b814f8579c4c8a304bbf
+            tree: 193cd02fbb20773ee92ea7b6fed6b17610655197
+          - pr: '168677'
+            os: windows-2025
+            head: 5836b20c97188c186418b814f8579c4c8a304bbf
+            tree: 193cd02fbb20773ee92ea7b6fed6b17610655197
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: e47564f49a9e3b7a70b481f1dffae88ebb33fc7d
+      CANDIDATE: ${{ matrix.head }}
+      PR_NUMBER: ${{ matrix.pr }}
+      EXPECTED_TREE: ${{ matrix.tree }}
+      HERMES_TEST_FILE_RETRIES: '0'
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check out the unmodified upstream commit
+        run: |
+          set -euo pipefail
+          git switch --detach "$BASE"
+          git update-ref refs/remotes/origin/main "$BASE"
+          git show -s --format='%H %s' "$BASE" "$CANDIDATE"
+          git diff --exit-code
+      - uses: ./.github/actions/setup-pm
+        with:
+          extras: '[]'
+          test-environment: 'true'
+          cache: 'false'
+          cache-python: 'false'
+      - name: Require the original assertion to fail with only the regression tests applied
+        run: |
+          set -euo pipefail
+          if [[ "$PR_NUMBER" == 168732 ]]; then
+            path=tests/hermes_cli/test_update_launch_completion.py
+            case_name=test_dashboard_releases_update_claim_after_boot_time_shift
+            expected='the dashboard is still alive but no longer updating'
+            failed=1
+          else
+            path=tests/hermes_cli/test_plugin_update_transaction.py
+            case_name=test_an_installed_tree_this_process_cannot_read_is_refused_before_anything_moves
+            expected='Could not preserve user files'
+            failed=2
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              case_name=test_dashboard_refuses_unlistable_plugin_before_staging
+              expected='[WinError 5] Access is denied'
+              failed=4
+            fi
+          fi
+          git restore --source="$CANDIDATE" --staged --worktree -- "$path"
+          git diff --stat "$BASE"
+          git hash-object "$path"
+          echo "FOCUS=$path::$case_name" >> "$GITHUB_ENV"
+          echo "COUNT=$failed" >> "$GITHUB_ENV"
+          "$HERMES_PYTHON" -V
+          just --version
+          set +e
+          just test "$path::$case_name" -v 2>&1 | tee "$RUNNER_TEMP/before.log"
+          result=${PIPESTATUS[0]}
+          set -e
+          test "$result" = 1
+          grep -F "$expected" "$RUNNER_TEMP/before.log" | head -c 900 || test $? = 141
+          grep -F "0 tests passed, $failed failed" "$RUNNER_TEMP/before.log"
+      - name: Verify the exact merged tree and rerun the identical test selection
+        run: |
+          set -euo pipefail
+          if [[ "$PR_NUMBER" == 168732 ]]; then
+            git restore --source="$CANDIDATE" --staged --worktree -- hermes_cli/update_lock.py
+          else
+            git restore --source="$CANDIDATE" --staged --worktree -- hermes_cli/plugins_cmd_{catalog,install,update}.py hermes_cli/plugins_transaction.py pm/filesystem.py tests/hermes_cli/test_plugin_update_unreadable_tree.py tests/pm/test_filesystem_inherit_acl.py
+          fi
+          git diff --check "$BASE"
+          git diff --stat "$BASE"
+          git write-tree
+          test "$(git write-tree)" = "$EXPECTED_TREE"
+          just test "$FOCUS" -v 2>&1 | tee "$RUNNER_TEMP/after.log"
+          grep -F "$COUNT tests passed, 0 failed" "$RUNNER_TEMP/after.log"
+      - name: Run related tests
+        id: suite
+        run: |
+          set -euo pipefail
+          if [[ "$PR_NUMBER" == 168732 ]]; then
+            just test -j 3 tests/hermes_cli/test_update_launch_completion.py tests/hermes_cli/test_update_lock*.py tests/hermes_cli/test_update_custody*.py tests/hermes_cli/test_update_completion_{lease,process,routing}.py tests/hermes_cli/test_venv_sync_update_tree.py tests/hermes_cli/test_update_marker_corpus.py tests/gateway/test_control_socket_vectors.py tests/hermes_cli/test_gateway_runtime_ensure.py
+          elif [[ "$RUNNER_OS" == Windows ]]; then
+            just test -j 2 tests/hermes_cli/test_plugin_update_unreadable_tree.py tests/hermes_cli/test_plugin_update_transaction.py tests/pm/test_filesystem_inherit_acl.py tests/pm/test_publication_acl_order.py
+          else
+            just test -j 3 tests/hermes_cli/test_plugin_update*.py tests/hermes_cli/test_plugin_install*.py tests/hermes_cli/test_plugins_cmd_catalog.py tests/hermes_cli/test_plugins_catalog_requires_hermes.py tests/hermes_cli/test_plugin_auto_update_safety.py tests/hermes_cli/test_plugins_auto_update*.py tests/hermes_cli/test_plugins_update*.py tests/hermes_cli/test_dashboard_plugins_update_all.py tests/pm/test_filesystem*.py tests/pm/test_publication_acl_order.py tests/pm/test_worker_publication.py
+          fi
+      - name: Run blocking checks
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.suite.outcome != 'skipped' }}
+        run: just check
