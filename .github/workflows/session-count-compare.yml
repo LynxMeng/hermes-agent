@@ -1,0 +1,76 @@
+name: Gateway session count before and after
+on:
+  push:
+    branches: ['verify/gateway-session-delegation-count-169294']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: a6e8e53ce557a24c67685c36aec07d3f96dde24f
+      CANDIDATE: 5e3032a558cff71f9fc639f1d1a0b1233b234c51
+      HERMES_TEST_FILE_RETRIES: '0'
+      HERMES_DISABLE_LAZY_INSTALLS: '1'
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Check out the upstream parent
+        run: |
+          cp .github/session_count_probe.py "$RUNNER_TEMP/probe.py"
+          test "$(git rev-parse "$CANDIDATE^")" = "$BASE"
+          git switch --detach "$BASE"
+          git update-ref refs/remotes/origin/main "$BASE"
+          git show -s --format='%H %s' "$BASE" "$CANDIDATE"
+          git diff --stat "$BASE" "$CANDIDATE"
+      - uses: ./.github/actions/setup-pm
+        with:
+          extras: '[]'
+          test-environment: 'true'
+          cache: 'false'
+          cache-python: 'false'
+      - name: Two real background workers on unmodified main
+        run: |
+          "$HERMES_PYTHON" -V
+          just --version
+          git diff --exit-code "$BASE"
+          HERMES_HOME="$(mktemp -d)" "$HERMES_PYTHON" - 2 < "$RUNNER_TEMP/probe.py"
+      - name: Baseline test suite
+        run: just test -j 3 tests/gateway/test_local_viewer_usage.py tests/tools/test_async_delegation.py tests/tools/test_async_delegation_record_retention.py tests/hermes_cli/test_gateway_tools.py tests/gateway/test_delegation_active_work_drain.py
+      - name: Require both new cases to fail on main
+        run: |
+          git restore --source="$CANDIDATE" --staged --worktree -- tests/gateway/test_local_viewer_usage.py
+          git diff --stat "$BASE"
+          set +e
+          just test tests/gateway/test_local_viewer_usage.py::test_usage_counts_only_this_sessions_live_delegations -v 2>&1 | tee "$RUNNER_TEMP/before.log"
+          result=${PIPESTATUS[0]}
+          set -e
+          test "$result" = 1
+          grep -F 'assert 1 == 0' "$RUNNER_TEMP/before.log"
+          grep -F 'assert 4 == 3' "$RUNNER_TEMP/before.log"
+          grep -F '0 tests passed, 2 failed' "$RUNNER_TEMP/before.log"
+      - name: Check the exact candidate and repeat the two-session probe
+        run: |
+          git restore --source="$BASE" --staged --worktree -- tests/gateway/test_local_viewer_usage.py
+          git switch --detach "$CANDIDATE"
+          git diff --check "$BASE" HEAD
+          git diff --exit-code "$CANDIDATE"
+          "$HERMES_PYTHON" scripts/check-windows-footguns.py --diff "$BASE"
+          HERMES_HOME="$(mktemp -d)" "$HERMES_PYTHON" - 0 < "$RUNNER_TEMP/probe.py"
+      - name: Same regression cases on the fix
+        run: |
+          just test tests/gateway/test_local_viewer_usage.py::test_usage_counts_only_this_sessions_live_delegations -v 2>&1 | tee "$RUNNER_TEMP/after.log"
+          grep -F '2 tests passed, 0 failed' "$RUNNER_TEMP/after.log"
+      - name: Related tests on the fix
+        run: just test -j 3 tests/gateway/test_local_viewer_usage.py tests/tools/test_async_delegation.py tests/tools/test_async_delegation_record_retention.py tests/hermes_cli/test_gateway_tools.py tests/gateway/test_delegation_active_work_drain.py
+      - name: Run blocking checks on the fix
+        if: ${{ !cancelled() }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          just check
